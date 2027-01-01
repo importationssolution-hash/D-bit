@@ -2,6 +2,10 @@ name: Compiler Debit
 on:
   push:
   workflow_dispatch:
+permissions:
+  contents: write
+env:
+  VERSION: 1.0.${{ github.run_number }}
 jobs:
   build:
     strategy:
@@ -19,7 +23,7 @@ jobs:
       - name: Ranger les fichiers
         run: |
           z=$(find . -name 'Debit*.zip' -not -path './.git/*' | head -1)
-          if [ -n "$z" ]; then unzip -oq "$z" -d du_zip; fi
+          if [ -n "$z" ]; then mkdir -p du_zip; cmake -E chdir du_zip cmake -E tar xf "$PWD/$z"; fi
           mkdir -p projet/src projet/ui
           cpp=$(find . -name 'Plugin*.cpp' -not -path './projet/*' | head -1)
           html=$(find . -name 'index*.html' -not -path './projet/*' | head -1)
@@ -67,12 +71,118 @@ jobs:
       - name: Signature locale (Mac)
         if: runner.os == 'macOS'
         run: find build/Debit_artefacts/Release -maxdepth 2 \( -name '*.vst3' -o -name '*.component' -o -name '*.app' \) -exec codesign --force --deep -s - {} \;
-      - name: Zip
+      - name: Zip (Windows)
+        if: runner.os == 'Windows'
         run: |
           cd build/Debit_artefacts/Release
-          if [ "$RUNNER_OS" = "macOS" ]; then mkdir ../livre; cp -R VST3 AU Standalone ../livre/; ditto -c -k ../livre "$GITHUB_WORKSPACE/Debit-Mac.zip"
-          else 7z a "$GITHUB_WORKSPACE/Debit-Windows.zip" VST3 Standalone; fi
+          7z a "$GITHUB_WORKSPACE/Debit-Windows.zip" VST3 Standalone
+      - name: Installateur (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          r=racine/Library/Audio/Plug-Ins
+          mkdir -p $r/VST3 $r/Components
+          cp -R build/Debit_artefacts/Release/VST3/Debit.vst3 $r/VST3/
+          cp -R build/Debit_artefacts/Release/AU/Debit.component $r/Components/
+          pkgbuild --analyze --root racine liste.plist
+          for i in 0 1 2; do plutil -replace $i.BundleIsRelocatable -bool NO liste.plist 2>/dev/null || true; done
+          pkgbuild --root racine --component-plist liste.plist --identifier com.debit.karaokerap.pkg --version "$VERSION" --install-location / Debit-Mac.pkg
       - uses: actions/upload-artifact@v4
         with:
           name: Debit-${{ matrix.nom }}
-          path: Debit-${{ matrix.nom }}.zip
+          path: |
+            Debit-Windows.zip
+            Debit-Mac.pkg
+  installateur:
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Fabriquer Debit-Setup.exe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis p7zip-full
+          7z x -y Debit-Windows.zip -oplugin
+          curl -fsSL -o webview2.exe "https://go.microsoft.com/fwlink/p/?LinkId=2124703" || rm -f webview2.exe
+          cat > setup.nsi <<'FIN'
+          Unicode true
+          !include MUI2.nsh
+          !include x64.nsh
+          !include LogicLib.nsh
+          !define CLE "Software\Microsoft\Windows\CurrentVersion\Uninstall\Debit"
+          !define WV "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+          Name "Debit"
+          OutFile "Debit-Setup.exe"
+          InstallDir "$PROGRAMFILES64\Debit"
+          RequestExecutionLevel admin
+          SetCompressor /SOLID lzma
+          !define MUI_ABORTWARNING
+          !insertmacro MUI_PAGE_WELCOME
+          !insertmacro MUI_PAGE_INSTFILES
+          !insertmacro MUI_PAGE_FINISH
+          !insertmacro MUI_UNPAGE_CONFIRM
+          !insertmacro MUI_UNPAGE_INSTFILES
+          !insertmacro MUI_LANGUAGE "French"
+          !insertmacro MUI_LANGUAGE "English"
+          LangString X64 ${LANG_FRENCH} "Debit demande Windows 64 bits."
+          LangString X64 ${LANG_ENGLISH} "Debit requires 64-bit Windows."
+          Function .onInit
+            ${IfNot} ${RunningX64}
+              MessageBox MB_ICONSTOP "$(X64)" /SD IDOK
+              Abort
+            ${EndIf}
+            SetRegView 64
+          FunctionEnd
+          Section
+            SetShellVarContext all
+            RMDir /r "$COMMONFILES64\VST3\Debit.vst3"
+            SetOutPath "$COMMONFILES64\VST3\Debit.vst3"
+            File /r "plugin/VST3/Debit.vst3/*"
+            SetOutPath "$PROGRAMFILES64\Debit"
+            File "plugin/Standalone/Debit.exe"
+            WriteUninstaller "$PROGRAMFILES64\Debit\Desinstaller.exe"
+            CreateShortcut "$SMPROGRAMS\Debit.lnk" "$PROGRAMFILES64\Debit\Debit.exe"
+            WriteRegStr HKLM "${CLE}" "DisplayName" "Debit"
+            WriteRegStr HKLM "${CLE}" "DisplayVersion" "${VERSION}"
+            WriteRegStr HKLM "${CLE}" "DisplayIcon" "$PROGRAMFILES64\Debit\Debit.exe"
+            WriteRegStr HKLM "${CLE}" "UninstallString" '"$PROGRAMFILES64\Debit\Desinstaller.exe"'
+            WriteRegDWORD HKLM "${CLE}" "NoModify" 1
+            WriteRegDWORD HKLM "${CLE}" "NoRepair" 1
+            SetRegView 32
+            ReadRegStr $0 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WV}" "pv"
+            ${If} $0 == ""
+              ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WV}" "pv"
+            ${EndIf}
+            SetRegView 64
+            ${If} $0 == ""
+              InitPluginsDir
+              SetOutPath "$PLUGINSDIR"
+              File /nonfatal "webview2.exe"
+              IfFileExists "$PLUGINSDIR\webview2.exe" 0 +2
+                ExecWait '"$PLUGINSDIR\webview2.exe" /silent /install'
+              SetOutPath "$PROGRAMFILES64\Debit"
+            ${EndIf}
+          SectionEnd
+          Section Uninstall
+            SetShellVarContext all
+            SetRegView 64
+            RMDir /r "$COMMONFILES64\VST3\Debit.vst3"
+            Delete "$PROGRAMFILES64\Debit\Debit.exe"
+            Delete "$PROGRAMFILES64\Debit\Desinstaller.exe"
+            RMDir "$PROGRAMFILES64\Debit"
+            Delete "$SMPROGRAMS\Debit.lnk"
+            DeleteRegKey HKLM "${CLE}"
+          SectionEnd
+          FIN
+          makensis -V2 -DVERSION="$VERSION" setup.nsi
+      - name: Publier la page de telechargement
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          printf 'Windows : telecharge Debit-Setup.exe et ouvre-le.\nMac : telecharge Debit-Mac.pkg et ouvre-le.\n\nDans FL Studio, lance ensuite Options > Manage plugins > Find installed plugins.\n' > notes.md
+          f=Debit-Setup.exe
+          if [ -f Debit-Mac.pkg ]; then f="$f Debit-Mac.pkg"; fi
+          gh release create "v$VERSION" $f --target "$GITHUB_SHA" --title "Debit $VERSION" --notes-file notes.md --latest
