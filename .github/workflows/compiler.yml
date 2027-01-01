@@ -58,7 +58,7 @@ jobs:
         run: |
           curl -fsSL -o wv2.zip https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.1901.177
           mkdir -p paquets/Microsoft.Web.WebView2.1.0.1901.177
-          unzip -oq wv2.zip -d paquets/Microsoft.Web.WebView2.1.0.1901.177
+          cmake -E chdir paquets/Microsoft.Web.WebView2.1.0.1901.177 cmake -E tar xf ../../wv2.zip
           echo "WV2=-DJUCE_WEBVIEW2_PACKAGE_LOCATION=$(pwd -W)/paquets" >> "$GITHUB_ENV"
       - name: Compiler
         run: |
